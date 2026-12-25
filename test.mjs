@@ -20,6 +20,8 @@ function createMockEnv({
   nativeRouteType = null,
   hasPicker = true,
   hasNativeEmitter = true,
+  pickerAutoUpdatesRoute = true,
+  hideAudioRouteStoreFromFindStore = false,
 } = {}) {
   const state = {
     appState: initialAppState,
@@ -54,7 +56,7 @@ function createMockEnv({
     NativeModules.AudioRoutePicker = {
       toggleSpeaker(on) {
         state.toggleSpeakerCalls.push(on);
-        if (on) {
+        if (pickerAutoUpdatesRoute && on) {
           state.routeType = 'speaker';
           if (state.nativeRouteType !== null) state.nativeRouteType = 'Speaker';
         }
@@ -122,6 +124,7 @@ function createMockEnv({
     },
     AudioRouteStore: {
       getCurrentRouteType: () => state.routeType,
+      getMultipleRoutesAvailable: () => false,
     },
     AppStateStore: {
       getState: () => state.appState,
@@ -131,14 +134,16 @@ function createMockEnv({
   const unbound = {
     metro: {
       common: { React, ReactNative, Dispatcher },
-      findByProps() {
+      findByProps(...props) {
         state.metroSearchesAtLoad += 1;
+        if (props.includes('getCurrentRouteType')) return stores.AudioRouteStore;
         return null;
       },
       findStore(name, opts) {
         state.metroSearchesAtLoad += 1;
-        if (opts && opts.short === false) return stores[name] || null;
-        return stores[`${name}Store`] || stores[name] || null;
+        const resolved = opts && opts.short === false ? name : `${name}Store`;
+        if (hideAudioRouteStoreFromFindStore && resolved === 'AudioRouteStore') return null;
+        return stores[resolved] || stores[name] || null;
       },
     },
     storage:
@@ -171,10 +176,13 @@ function createMockEnv({
     unbound.flux = {
       getStore(name) {
         state.metroSearchesAtLoad += 1;
+        if (hideAudioRouteStoreFromFindStore && name === 'AudioRouteStore') return null;
         return stores[name] || null;
       },
     };
-    unbound.metro.stores = stores;
+    unbound.metro.stores = hideAudioRouteStoreFromFindStore
+      ? { ...stores, AudioRouteStore: undefined }
+      : stores;
   }
 
   function emitAppState(next) {
@@ -241,7 +249,6 @@ function loadLikeUnboundV1(env) {
   return plugin?.default ?? plugin;
 }
 
-const flush = () => new Promise((r) => setTimeout(r, 20));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 test('manifest satisfies Unbound v0.5.3 and v1.x required fields', () => {
@@ -287,7 +294,7 @@ test('entering Discord while on voice switches from receiver to speakerphone (v0
     assert.deepEqual(env.state.toggleSpeakerCalls, []);
 
     env.emitAppState('active');
-    await flush();
+    await wait(220);
 
     assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
     assert.equal(env.state.routeType, 'speaker');
@@ -296,6 +303,92 @@ test('entering Discord while on voice switches from receiver to speakerphone (v0
     if (prevUnbound === undefined) delete globalThis.unbound;
     else globalThis.unbound = prevUnbound;
   }
+});
+
+test('never double-toggles when iOS route lags as receiver after first toggleSpeaker(true)', async () => {
+  const env = createMockEnv({
+    version: '1.x',
+    initialAppState: 'background',
+    inVoice: true,
+    voiceChannelId: '12345',
+    routeType: 'receiver',
+    nativeRouteType: 'Receiver',
+    pickerAutoUpdatesRoute: false,
+  });
+  const plugin = loadLikeUnboundV1(env);
+  plugin.start();
+
+  env.emitAppState('active');
+  await wait(700);
+
+  assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
+  plugin.stop();
+});
+
+test('never blindly calls toggleSpeaker when route is unknown (prevents turning speaker off)', async () => {
+  const env = createMockEnv({
+    version: '1.x',
+    initialAppState: 'background',
+    inVoice: true,
+    voiceChannelId: '12345',
+    routeType: 'unknown',
+    nativeRouteType: '',
+    hasNativeEmitter: false,
+  });
+  const plugin = loadLikeUnboundV1(env);
+  plugin.start();
+
+  env.emitAppState('active');
+  await wait(1350);
+
+  assert.deepEqual(env.state.toggleSpeakerCalls, []);
+  plugin.stop();
+});
+
+test('never calls toggleSpeaker when already on speakerphone on returning to app', async () => {
+  const env = createMockEnv({
+    version: '1.x',
+    initialAppState: 'background',
+    inVoice: true,
+    voiceChannelId: '12345',
+    routeType: 'speaker',
+    nativeRouteType: 'Speaker',
+  });
+  const plugin = loadLikeUnboundV1(env);
+  plugin.start();
+
+  env.emitAppState('active');
+  await wait(650);
+
+  assert.deepEqual(env.state.toggleSpeakerCalls, []);
+  plugin.stop();
+});
+
+test('catches delayed drop to receiver after foregrounding and switches once', async () => {
+  const env = createMockEnv({
+    version: '1.x',
+    initialAppState: 'background',
+    inVoice: true,
+    voiceChannelId: '12345',
+    routeType: 'speaker',
+    nativeRouteType: 'Speaker',
+  });
+  const plugin = loadLikeUnboundV1(env);
+  plugin.start();
+
+  env.emitAppState('active');
+  await wait(220);
+  assert.deepEqual(env.state.toggleSpeakerCalls, []);
+
+  // Simulate iOS dropping speaker -> receiver at ~300ms after foreground
+  env.state.routeType = 'receiver';
+  env.state.nativeRouteType = 'Receiver';
+
+  await wait(380);
+  assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
+  assert.equal(env.state.routeType, 'speaker');
+
+  plugin.stop();
 });
 
 test('deduplicates simultaneous AppState and APP_STATE_UPDATE foreground events', async () => {
@@ -312,39 +405,37 @@ test('deduplicates simultaneous AppState and APP_STATE_UPDATE foreground events'
 
   env.emitAppState('active');
   env.emitFluxAppState('active');
-  await flush();
+  await wait(220);
 
   assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
   plugin.stop();
 });
 
-test('recovers if iOS audio session resets route back to receiver shortly after foregrounding', async () => {
+test('falls back to findByProps for AudioRouteStore when findStore misses', async () => {
   const env = createMockEnv({
-    version: '1.x',
+    version: '0.5.3',
     initialAppState: 'background',
     inVoice: true,
     voiceChannelId: '12345',
     routeType: 'receiver',
-    nativeRouteType: 'Receiver',
+    hasNativeEmitter: false,
+    hideAudioRouteStoreFromFindStore: true,
   });
-  const plugin = loadLikeUnboundV1(env);
-  plugin.start();
+  const prevUnbound = globalThis.unbound;
+  globalThis.unbound = env.unbound;
+  try {
+    const plugin = loadLikeUnboundV053(env);
+    plugin.start();
 
-  env.emitAppState('active');
-  await flush();
-  assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
+    env.emitAppState('active');
+    await wait(220);
 
-  // Simulate iOS AudioSessionModeManager reverting route back to receiver after 80ms
-  await wait(80);
-  env.state.routeType = 'receiver';
-  env.state.nativeRouteType = 'Receiver';
-
-  // Wait for 200ms retry wave to run
-  await wait(180);
-  assert.deepEqual(env.state.toggleSpeakerCalls, [true, true]);
-  assert.equal(env.state.routeType, 'speaker');
-
-  plugin.stop();
+    assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
+    plugin.stop();
+  } finally {
+    if (prevUnbound === undefined) delete globalThis.unbound;
+    else globalThis.unbound = prevUnbound;
+  }
 });
 
 test('respects Bluetooth/AirPods and wired headphones by default, overrides when disabled', async () => {
@@ -360,14 +451,13 @@ test('respects Bluetooth/AirPods and wired headphones by default, overrides when
   plugin.start();
 
   env.emitAppState('active');
-  await flush();
+  await wait(220);
   assert.deepEqual(env.state.toggleSpeakerCalls, []);
 
-  // Turn off respectExternalAudio in storage and re-enter Discord
   env.unbound.storage.getBucket(manifest.id).set('respectExternalAudio', false);
   env.emitAppState('background');
   env.emitAppState('active');
-  await flush();
+  await wait(220);
   assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
 
   plugin.stop();
@@ -386,7 +476,7 @@ test('does nothing when entering Discord while NOT on a voice call', async () =>
   plugin.start();
 
   env.emitAppState('active');
-  await flush();
+  await wait(220);
   assert.deepEqual(env.state.toggleSpeakerCalls, []);
 
   plugin.stop();
@@ -405,7 +495,7 @@ test('switches to speakerphone on connecting to a DM or server voice call', asyn
   plugin.start();
 
   env.emitRtcState('RTC_CONNECTED', 'dm-call-99');
-  await flush();
+  await wait(220);
   assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
 
   plugin.stop();
@@ -426,20 +516,6 @@ test('stop() unsubscribes every AppState and Dispatcher listener with zero leaks
   assert.equal(env.state.fluxListeners.get('RTC_CONNECTION_STATE')?.size, 0);
 });
 
-test('getSettingsPanel renders a React element without crashing', () => {
-  const env = createMockEnv({ version: '1.x', initialAppState: 'active', inVoice: true, voiceChannelId: '777' });
-  const plugin = loadLikeUnboundV1(env);
-  plugin.start();
-
-  const el = plugin.getSettingsPanel();
-  assert.ok(el && el.$$typeof === 'mock-element');
-  assert.equal(typeof el.type, 'function');
-  const tree = el.type();
-  assert.ok(tree && tree.$$typeof === 'mock-element');
-
-  plugin.stop();
-});
-
 test('handles APP_STATE_UPDATE active even when RN AppState.currentState lags behind', async () => {
   const env = createMockEnv({
     version: '1.x',
@@ -452,9 +528,8 @@ test('handles APP_STATE_UPDATE active even when RN AppState.currentState lags be
   const plugin = loadLikeUnboundV1(env);
   plugin.start();
 
-  // Dispatch Flux APP_STATE_UPDATE('active') while AppState.currentState is still 'background'
   env.Dispatcher.dispatch({ type: 'APP_STATE_UPDATE', state: 'active' });
-  await flush();
+  await wait(220);
 
   assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
   plugin.stop();
@@ -476,7 +551,7 @@ test('manual Switch to Speakerphone Now button forces toggleSpeaker(true) even i
   const tree = el.type();
   const button = tree.children[tree.children.length - 1];
   button.props.onPress();
-  await flush();
+  await wait(30);
 
   assert.deepEqual(env.state.toggleSpeakerCalls, [true]);
   plugin.stop();

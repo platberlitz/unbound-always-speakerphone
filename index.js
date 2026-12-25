@@ -2,8 +2,9 @@
   'use strict';
 
   var PLUGIN_ID = 'platberlitz.always-speakerphone';
-  var WAVE_DELAYS_MS = [0, 200, 600, 1200];
-  var DEDUPE_WINDOW_MS = 150;
+  var WAVE_DELAYS_MS = [150, 500, 1200];
+  var DEDUPE_WINDOW_MS = 250;
+  var MAX_LOGS = 8;
 
   var DEFAULT_SETTINGS = {
     enabledOnForeground: true,
@@ -24,10 +25,30 @@
   var lastWaveAt = 0;
   var lastAppState = null;
   var lastVoiceChannelId = null;
+  var recentLogs = [];
+  var lastRawNativeRoute = null;
 
   var cachedStores = null;
   var cachedRN = null;
   var cachedDispatcher = null;
+  var cachedNativeEmitter = null;
+  var nativeEmitterSearched = false;
+
+  function addLog(message) {
+    try {
+      var now = new Date();
+      var hh = String(now.getHours());
+      var mm = String(now.getMinutes());
+      var ss = String(now.getSeconds());
+      if (hh.length < 2) hh = '0' + hh;
+      if (mm.length < 2) mm = '0' + mm;
+      if (ss.length < 2) ss = '0' + ss;
+      recentLogs.unshift(hh + ':' + mm + ':' + ss + ' ' + message);
+      if (recentLogs.length > MAX_LOGS) {
+        recentLogs.length = MAX_LOGS;
+      }
+    } catch (_) {}
+  }
 
   function getGlobal() {
     if (typeof globalThis !== 'undefined') return globalThis;
@@ -103,7 +124,17 @@
     return null;
   }
 
-  function findStore(name) {
+  function findByPropsSafe() {
+    var ub = getUnbound();
+    if (!ub || !ub.metro || typeof ub.metro.findByProps !== 'function') return null;
+    try {
+      return ub.metro.findByProps.apply(ub.metro, arguments) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function findStore(name, fallbackProps) {
     var ub = getUnbound();
     if (!ub) return null;
 
@@ -137,21 +168,26 @@
       } catch (_) {}
     }
 
+    if (fallbackProps && fallbackProps.length > 0) {
+      var byProps = findByPropsSafe.apply(null, fallbackProps);
+      if (byProps) return byProps;
+    }
+
     return null;
   }
 
   function getStores() {
     if (!cachedStores) {
       cachedStores = {
-        RTCConnectionStore: findStore('RTCConnectionStore'),
-        SelectedChannelStore: findStore('SelectedChannelStore'),
-        AudioRouteStore: findStore('AudioRouteStore'),
+        RTCConnectionStore: findStore('RTCConnectionStore', ['isConnected', 'getChannelId', 'getMediaSessionId']),
+        SelectedChannelStore: findStore('SelectedChannelStore', ['getVoiceChannelId', 'getChannelId']),
+        AudioRouteStore: findStore('AudioRouteStore', ['getCurrentRouteType', 'getMultipleRoutesAvailable']) || findByPropsSafe('getCurrentRouteType'),
         AppStateStore: findStore('AppStateStore'),
       };
     } else {
-      if (!cachedStores.RTCConnectionStore) cachedStores.RTCConnectionStore = findStore('RTCConnectionStore');
-      if (!cachedStores.SelectedChannelStore) cachedStores.SelectedChannelStore = findStore('SelectedChannelStore');
-      if (!cachedStores.AudioRouteStore) cachedStores.AudioRouteStore = findStore('AudioRouteStore');
+      if (!cachedStores.RTCConnectionStore) cachedStores.RTCConnectionStore = findStore('RTCConnectionStore', ['isConnected', 'getChannelId', 'getMediaSessionId']);
+      if (!cachedStores.SelectedChannelStore) cachedStores.SelectedChannelStore = findStore('SelectedChannelStore', ['getVoiceChannelId', 'getChannelId']);
+      if (!cachedStores.AudioRouteStore) cachedStores.AudioRouteStore = findStore('AudioRouteStore', ['getCurrentRouteType', 'getMultipleRoutesAvailable']) || findByPropsSafe('getCurrentRouteType');
       if (!cachedStores.AppStateStore) cachedStores.AppStateStore = findStore('AppStateStore');
     }
     return cachedStores;
@@ -210,16 +246,30 @@
   }
 
   function getNativeAudioRouteEmitter() {
+    if (cachedNativeEmitter) return cachedNativeEmitter;
     var rn = getReactNative();
-    if (!rn) return null;
-    if (rn.TurboModuleRegistry && typeof rn.TurboModuleRegistry.get === 'function') {
-      try {
-        var mod = rn.TurboModuleRegistry.get('NativeAudioRouteEmitterModule');
-        if (mod) return mod;
-      } catch (_) {}
+    if (rn) {
+      if (rn.TurboModuleRegistry && typeof rn.TurboModuleRegistry.get === 'function') {
+        try {
+          var mod = rn.TurboModuleRegistry.get('NativeAudioRouteEmitterModule');
+          if (mod) {
+            cachedNativeEmitter = mod;
+            return mod;
+          }
+        } catch (_) {}
+      }
+      if (rn.NativeModules && rn.NativeModules.NativeAudioRouteEmitterModule) {
+        cachedNativeEmitter = rn.NativeModules.NativeAudioRouteEmitterModule;
+        return cachedNativeEmitter;
+      }
     }
-    if (rn.NativeModules && rn.NativeModules.NativeAudioRouteEmitterModule) {
-      return rn.NativeModules.NativeAudioRouteEmitterModule;
+    if (!nativeEmitterSearched) {
+      nativeEmitterSearched = true;
+      var byMetro = findByPropsSafe('getCurrentRoute', 'addListener');
+      if (byMetro && typeof byMetro.getCurrentRoute === 'function') {
+        cachedNativeEmitter = byMetro;
+        return cachedNativeEmitter;
+      }
     }
     return null;
   }
@@ -234,30 +284,6 @@
     return 'unknown';
   }
 
-  function getCurrentAudioRoute() {
-    var emitter = getNativeAudioRouteEmitter();
-    if (emitter && typeof emitter.getCurrentRoute === 'function') {
-      try {
-        var maybePromise = emitter.getCurrentRoute();
-        if (maybePromise && typeof maybePromise.then === 'function') {
-          return maybePromise.then(
-            function (result) {
-              var routeFromNative = normalizeRoute(result && result.routeType);
-              if (routeFromNative !== 'unknown') return routeFromNative;
-              return getStoreAudioRoute();
-            },
-            function () {
-              return getStoreAudioRoute();
-            }
-          );
-        }
-        var directRoute = normalizeRoute(maybePromise && maybePromise.routeType);
-        if (directRoute !== 'unknown') return Promise.resolve(directRoute);
-      } catch (_) {}
-    }
-    return Promise.resolve(getStoreAudioRoute());
-  }
-
   function getStoreAudioRoute() {
     var stores = getStores();
     var audioRouteStore = stores.AudioRouteStore;
@@ -267,6 +293,34 @@
       } catch (_) {}
     }
     return 'unknown';
+  }
+
+  function getCurrentAudioRoute() {
+    var emitter = getNativeAudioRouteEmitter();
+    if (emitter && typeof emitter.getCurrentRoute === 'function') {
+      try {
+        var maybePromise = emitter.getCurrentRoute();
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          return maybePromise.then(
+            function (result) {
+              var rawStr = result && typeof result.routeType === 'string' ? result.routeType : (typeof result === 'string' ? result : null);
+              lastRawNativeRoute = rawStr;
+              var routeFromNative = normalizeRoute(rawStr);
+              if (routeFromNative !== 'unknown') return routeFromNative;
+              return getStoreAudioRoute();
+            },
+            function () {
+              return getStoreAudioRoute();
+            }
+          );
+        }
+        var directRaw = maybePromise && typeof maybePromise.routeType === 'string' ? maybePromise.routeType : (typeof maybePromise === 'string' ? maybePromise : null);
+        lastRawNativeRoute = directRaw;
+        var directRoute = normalizeRoute(directRaw);
+        if (directRoute !== 'unknown') return Promise.resolve(directRoute);
+      } catch (_) {}
+    }
+    return Promise.resolve(getStoreAudioRoute());
   }
 
   function getActiveVoiceChannelId() {
@@ -347,11 +401,12 @@
 
   function applySpeakerphoneOnce(options) {
     var force = Boolean(options && options.force);
-    var allowUnknownFallback = Boolean(options && options.allowUnknownFallback);
+    var reasonTag = (options && options.reasonTag) || 'check';
     var expectedToken = options && typeof options.token === 'number' ? options.token : null;
 
     var picker = getAudioRoutePicker();
     if (!picker || typeof picker.toggleSpeaker !== 'function') {
+      addLog(reasonTag + ': picker missing');
       return Promise.resolve({ switched: false, reason: 'picker-missing' });
     }
 
@@ -372,28 +427,33 @@
       }
 
       if (!force && route === 'speaker') {
+        addLog(reasonTag + ': already speaker');
         return { switched: false, reason: 'already-speaker', route: route };
+      }
+
+      if (!force && route === 'unknown') {
+        addLog(reasonTag + ': route unknown (skip)');
+        return { switched: false, reason: 'route-unknown-skip', route: route };
       }
 
       var respectExternal = !force && getSetting('respectExternalAudio');
       if (respectExternal && (route === 'bluetooth' || route === 'wired')) {
+        addLog(reasonTag + ': keep ' + route);
         return { switched: false, reason: 'external-audio', route: route };
-      }
-
-      if (respectExternal && route === 'unknown' && !allowUnknownFallback) {
-        return { switched: false, reason: 'route-unknown-wait', route: route };
       }
 
       try {
         picker.toggleSpeaker(true);
+        addLog(reasonTag + ': ' + route + ' -> speaker');
         return { switched: true, reason: 'switched', route: route };
       } catch (_) {
+        addLog(reasonTag + ': toggleSpeaker error');
         return { switched: false, reason: 'native-error', route: route };
       }
     });
   }
 
-  function scheduleSpeakerphoneWave() {
+  function scheduleSpeakerphoneWave(reasonTag) {
     if (!running) return;
     if (!isAppActive() || !isInVoice()) return;
 
@@ -405,16 +465,24 @@
     clearPendingTimers();
     lastWaveAt = now;
     var token = waveToken;
+    var settled = false;
 
     for (var i = 0; i < WAVE_DELAYS_MS.length; i++) {
-      (function (index, delay) {
-        var isLast = index === WAVE_DELAYS_MS.length - 1;
+      (function (delay) {
         var runAttempt = function () {
-          if (!running || token !== waveToken) return;
+          if (!running || settled || token !== waveToken) return;
           applySpeakerphoneOnce({
             force: false,
-            allowUnknownFallback: isLast,
             token: token,
+            reasonTag: reasonTag || 'wave',
+          }).then(function (res) {
+            if (!res || token !== waveToken) return;
+            // Once we explicitly switched to speakerphone OR saw Bluetooth/wired to respect,
+            // stop the wave immediately so we never double-toggle AudioRoutePicker.toggleSpeaker!
+            if (res.switched || res.reason === 'external-audio') {
+              settled = true;
+              clearPendingTimers();
+            }
           });
         };
 
@@ -424,7 +492,7 @@
           var id = setTimeout(runAttempt, delay);
           pendingTimers.push(id);
         }
-      })(i, WAVE_DELAYS_MS[i]);
+      })(WAVE_DELAYS_MS[i]);
     }
   }
 
@@ -435,7 +503,7 @@
 
     if (nextState === 'active') {
       if (prevState !== 'active' && getSetting('enabledOnForeground') && isInVoice()) {
-        scheduleSpeakerphoneWave();
+        scheduleSpeakerphoneWave('fg');
       }
     } else {
       clearPendingTimers();
@@ -464,7 +532,7 @@
       var changedCall = currentChannelId !== lastVoiceChannelId;
       lastVoiceChannelId = currentChannelId;
       if (changedCall && getSetting('enabledOnVoiceJoin') && isAppActive()) {
-        scheduleSpeakerphoneWave();
+        scheduleSpeakerphoneWave('join');
       }
     } else if (!isInVoice()) {
       lastVoiceChannelId = null;
@@ -498,10 +566,15 @@
       var setRespectExternalAudio = _respect[1];
 
       var _status = ReactLib.useState(function () {
+        var stores = getStores();
         return {
           inVoice: isInVoice(),
           route: getStoreAudioRoute(),
+          storeFound: Boolean(stores.AudioRouteStore),
+          emitterFound: Boolean(getNativeAudioRouteEmitter()),
+          rawNative: lastRawNativeRoute,
           hasPicker: Boolean(getAudioRoutePicker() && typeof getAudioRoutePicker().toggleSpeaker === 'function'),
+          logs: recentLogs.slice(),
           note: '',
         };
       });
@@ -509,13 +582,20 @@
       var setStatus = _status[1];
 
       function refreshStatus(noteText) {
+        var stores = getStores();
         var voiceNow = isInVoice();
         var pickerNow = Boolean(getAudioRoutePicker() && typeof getAudioRoutePicker().toggleSpeaker === 'function');
+        var storeFoundNow = Boolean(stores.AudioRouteStore);
+        var emitterFoundNow = Boolean(getNativeAudioRouteEmitter());
         getCurrentAudioRoute().then(function (route) {
           setStatus({
             inVoice: voiceNow,
             route: route,
+            storeFound: storeFoundNow,
+            emitterFound: emitterFoundNow,
+            rawNative: lastRawNativeRoute,
             hasPicker: pickerNow,
+            logs: recentLogs.slice(),
             note: typeof noteText === 'string' ? noteText : '',
           });
         });
@@ -624,7 +704,7 @@
           ReactLib.createElement(
             Text,
             { style: { fontSize: 13, fontWeight: '700', color: '#B5BAC1', marginBottom: 6 } },
-            'STATUS'
+            'STATUS (v1.0.1)'
           ),
           ReactLib.createElement(
             Text,
@@ -634,13 +714,25 @@
           ReactLib.createElement(
             Text,
             { style: { fontSize: 14, color: '#DBDEE1', marginBottom: 3 } },
-            'Detected audio route: ' + status.route
+            'Detected audio route: ' + status.route + (status.rawNative ? ' (raw: ' + status.rawNative + ')' : '')
+          ),
+          ReactLib.createElement(
+            Text,
+            { style: { fontSize: 14, color: '#DBDEE1', marginBottom: 3 } },
+            'Route store / emitter: ' + (status.storeFound ? 'Store OK' : 'No store') + ' / ' + (status.emitterFound ? 'Emitter OK' : 'No emitter')
           ),
           ReactLib.createElement(
             Text,
             { style: { fontSize: 14, color: '#DBDEE1' } },
             'iOS AudioRoutePicker: ' + (status.hasPicker ? 'Available' : 'Not found')
           ),
+          status.logs && status.logs.length > 0
+            ? ReactLib.createElement(
+                Text,
+                { style: { fontSize: 12, color: '#949BA4', marginTop: 8, lineHeight: 17 } },
+                'Recent:\n' + status.logs.join('\n')
+              )
+            : null,
           status.note
             ? ReactLib.createElement(
                 Text,
@@ -654,9 +746,9 @@
           {
             activeOpacity: 0.75,
             onPress: function () {
-              applySpeakerphoneOnce({ force: true, allowUnknownFallback: true }).then(function (res) {
+              applySpeakerphoneOnce({ force: true, reasonTag: 'manual' }).then(function (res) {
                 var msg = res && res.switched
-                  ? 'Switched to speakerphone.'
+                  ? 'Called toggleSpeaker(true).'
                   : 'Result: ' + (res && res.reason ? res.reason : 'no change');
                 refreshStatus(msg);
               });
@@ -688,8 +780,11 @@
       cachedStores = null;
       cachedRN = null;
       cachedDispatcher = null;
+      cachedNativeEmitter = null;
+      nativeEmitterSearched = false;
       lastAppState = readAppState();
       lastVoiceChannelId = getActiveVoiceChannelId();
+      addLog('started');
 
       var rn = getReactNative();
       if (rn && rn.AppState && typeof rn.AppState.addEventListener === 'function') {
@@ -733,7 +828,7 @@
       }
 
       if (getSetting('enabledOnForeground') && isAppActive() && isInVoice()) {
-        scheduleSpeakerphoneWave();
+        scheduleSpeakerphoneWave('start');
       }
     },
 
@@ -752,6 +847,8 @@
       cachedStores = null;
       cachedRN = null;
       cachedDispatcher = null;
+      cachedNativeEmitter = null;
+      nativeEmitterSearched = false;
     },
 
     getSettingsPanel: function getSettingsPanel() {

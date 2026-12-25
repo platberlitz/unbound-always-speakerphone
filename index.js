@@ -2,9 +2,12 @@
   'use strict';
 
   var PLUGIN_ID = 'platberlitz.always-speakerphone';
-  var WAVE_DELAYS_MS = [150, 500, 1200];
+  var PLUGIN_VERSION = '1.0.2';
+  var WAVE_DELAYS_MS = [150, 500, 1200, 2200];
+  var FOREGROUND_GUARD_MS = 4500;
+  var SWITCH_COOLDOWN_MS = 700;
   var DEDUPE_WINDOW_MS = 250;
-  var MAX_LOGS = 8;
+  var MAX_LOGS = 10;
 
   var DEFAULT_SETTINGS = {
     enabledOnForeground: true,
@@ -23,14 +26,16 @@
   var pendingTimers = [];
   var waveToken = 0;
   var lastWaveAt = 0;
+  var lastSwitchAt = 0;
+  var foregroundGuardUntil = 0;
   var lastAppState = null;
+  var appStateEventCount = 0;
   var lastVoiceChannelId = null;
   var recentLogs = [];
   var lastRawNativeRoute = null;
 
   var cachedStores = null;
   var cachedRN = null;
-  var cachedDispatcher = null;
   var cachedNativeEmitter = null;
   var nativeEmitterSearched = false;
 
@@ -101,27 +106,13 @@
     return null;
   }
 
-  function getDispatcher() {
-    if (cachedDispatcher) return cachedDispatcher;
-    var ub = getUnbound();
-    if (ub && ub.metro && ub.metro.common && ub.metro.common.Dispatcher) {
-      cachedDispatcher = ub.metro.common.Dispatcher;
-      return cachedDispatcher;
+  function unwrapModule(mod, expectedMethod) {
+    if (!mod) return null;
+    if (expectedMethod && typeof mod[expectedMethod] === 'function') return mod;
+    if (mod.default && (!expectedMethod || typeof mod.default[expectedMethod] === 'function')) {
+      return mod.default;
     }
-    if (ub && ub.flux && ub.flux.Dispatcher) {
-      cachedDispatcher = ub.flux.Dispatcher;
-      return cachedDispatcher;
-    }
-    if (ub && ub.metro && typeof ub.metro.findByProps === 'function') {
-      try {
-        var found = ub.metro.findByProps('dispatch', 'subscribe');
-        if (found) {
-          cachedDispatcher = found;
-          return cachedDispatcher;
-        }
-      } catch (_) {}
-    }
-    return null;
+    return mod;
   }
 
   function findByPropsSafe() {
@@ -134,43 +125,131 @@
     }
   }
 
-  function findStore(name, fallbackProps) {
+  function getFluxStoresList(seedStore) {
+    var ub = getUnbound();
+
+    // 1. Walk prototype chain of a known live Flux store (like AudioRouteStore) to reach Store.getAll()
+    if (seedStore && seedStore.constructor) {
+      var ctor = seedStore.constructor;
+      for (var depth = 0; depth < 6 && ctor; depth++) {
+        try {
+          if (typeof ctor.getAll === 'function') {
+            var allFromSeed = ctor.getAll();
+            if (Array.isArray(allFromSeed) && allFromSeed.length > 0) return allFromSeed;
+          }
+        } catch (_) {}
+        try {
+          ctor = Object.getPrototypeOf(ctor);
+        } catch (_) {
+          ctor = null;
+        }
+      }
+    }
+
+    // 2. Check unbound.flux.Store.getAll()
+    if (ub && ub.flux && ub.flux.Store && typeof ub.flux.Store.getAll === 'function') {
+      try {
+        var allFromUb = ub.flux.Store.getAll();
+        if (Array.isArray(allFromUb) && allFromUb.length > 0) return allFromUb;
+      } catch (_) {}
+    }
+
+    // 3. Check Metro for the Flux package exporting Store
+    var fluxPkg = findByPropsSafe('Store', 'Dispatcher') || findByPropsSafe('Store', 'useStateFromStores');
+    if (fluxPkg && fluxPkg.Store && typeof fluxPkg.Store.getAll === 'function') {
+      try {
+        var allFromPkg = fluxPkg.Store.getAll();
+        if (Array.isArray(allFromPkg) && allFromPkg.length > 0) return allFromPkg;
+      } catch (_) {}
+    }
+
+    return null;
+  }
+
+  function getStoreName(store) {
+    if (!store) return '';
+    try {
+      if (typeof store.getName === 'function') {
+        var n = store.getName();
+        if (typeof n === 'string' && n) return n;
+      }
+    } catch (_) {}
+    try {
+      if (store.constructor && typeof store.constructor.displayName === 'string') {
+        return store.constructor.displayName;
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  function findStoreFromList(allStores, name, predicate) {
+    if (!Array.isArray(allStores)) return null;
+    for (var i = 0; i < allStores.length; i++) {
+      var s = allStores[i];
+      if (!s) continue;
+      if (getStoreName(s) === name) return s;
+    }
+    if (typeof predicate === 'function') {
+      for (var j = 0; j < allStores.length; j++) {
+        var candidate = allStores[j];
+        try {
+          if (candidate && predicate(candidate)) return candidate;
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  function findStoreDirect(name, expectedMethod, fallbackProps) {
     var ub = getUnbound();
     if (!ub) return null;
 
     if (ub.flux && typeof ub.flux.getStore === 'function') {
       try {
-        var fluxStore = ub.flux.getStore(name);
-        if (fluxStore) return fluxStore;
+        var fluxStore = unwrapModule(ub.flux.getStore(name), expectedMethod);
+        if (fluxStore && (!expectedMethod || typeof fluxStore[expectedMethod] === 'function')) {
+          return fluxStore;
+        }
       } catch (_) {}
     }
 
     if (ub.metro && ub.metro.stores && ub.metro.stores[name]) {
-      return ub.metro.stores[name];
+      var mapped = unwrapModule(ub.metro.stores[name], expectedMethod);
+      if (mapped && (!expectedMethod || typeof mapped[expectedMethod] === 'function')) {
+        return mapped;
+      }
     }
 
     if (ub.metro && typeof ub.metro.findStore === 'function') {
       try {
-        var exact = ub.metro.findStore(name, { short: false });
-        if (exact) return exact;
+        var exact = unwrapModule(ub.metro.findStore(name, { short: false }), expectedMethod);
+        if (exact && (!expectedMethod || typeof exact[expectedMethod] === 'function')) {
+          return exact;
+        }
       } catch (_) {}
       try {
         var shortName = name.replace(/Store$/, '');
-        var shortStore = ub.metro.findStore(shortName);
-        if (shortStore) return shortStore;
+        var shortStore = unwrapModule(ub.metro.findStore(shortName), expectedMethod);
+        if (shortStore && (!expectedMethod || typeof shortStore[expectedMethod] === 'function')) {
+          return shortStore;
+        }
       } catch (_) {}
     }
 
     if (ub.metro && typeof ub.metro.findByStoreName === 'function') {
       try {
-        var byName = ub.metro.findByStoreName(name);
-        if (byName) return byName;
+        var byName = unwrapModule(ub.metro.findByStoreName(name), expectedMethod);
+        if (byName && (!expectedMethod || typeof byName[expectedMethod] === 'function')) {
+          return byName;
+        }
       } catch (_) {}
     }
 
     if (fallbackProps && fallbackProps.length > 0) {
-      var byProps = findByPropsSafe.apply(null, fallbackProps);
-      if (byProps) return byProps;
+      var byProps = unwrapModule(findByPropsSafe.apply(null, fallbackProps), expectedMethod);
+      if (byProps && (!expectedMethod || typeof byProps[expectedMethod] === 'function')) {
+        return byProps;
+      }
     }
 
     return null;
@@ -179,18 +258,103 @@
   function getStores() {
     if (!cachedStores) {
       cachedStores = {
-        RTCConnectionStore: findStore('RTCConnectionStore', ['isConnected', 'getChannelId', 'getMediaSessionId']),
-        SelectedChannelStore: findStore('SelectedChannelStore', ['getVoiceChannelId', 'getChannelId']),
-        AudioRouteStore: findStore('AudioRouteStore', ['getCurrentRouteType', 'getMultipleRoutesAvailable']) || findByPropsSafe('getCurrentRouteType'),
-        AppStateStore: findStore('AppStateStore'),
+        AudioRouteStore: null,
+        RTCConnectionStore: null,
+        SelectedChannelStore: null,
+        VoiceStateStore: null,
+        AppStateStore: null,
       };
-    } else {
-      if (!cachedStores.RTCConnectionStore) cachedStores.RTCConnectionStore = findStore('RTCConnectionStore', ['isConnected', 'getChannelId', 'getMediaSessionId']);
-      if (!cachedStores.SelectedChannelStore) cachedStores.SelectedChannelStore = findStore('SelectedChannelStore', ['getVoiceChannelId', 'getChannelId']);
-      if (!cachedStores.AudioRouteStore) cachedStores.AudioRouteStore = findStore('AudioRouteStore', ['getCurrentRouteType', 'getMultipleRoutesAvailable']) || findByPropsSafe('getCurrentRouteType');
-      if (!cachedStores.AppStateStore) cachedStores.AppStateStore = findStore('AppStateStore');
     }
+
+    if (!cachedStores.AudioRouteStore) {
+      cachedStores.AudioRouteStore =
+        findStoreDirect('AudioRouteStore', 'getCurrentRouteType', ['getCurrentRouteType', 'getMultipleRoutesAvailable']) ||
+        unwrapModule(findByPropsSafe('getCurrentRouteType'), 'getCurrentRouteType');
+    }
+
+    var allStores = null;
+    if (
+      !cachedStores.RTCConnectionStore ||
+      !cachedStores.SelectedChannelStore ||
+      !cachedStores.VoiceStateStore ||
+      !cachedStores.AppStateStore ||
+      !cachedStores.AudioRouteStore
+    ) {
+      allStores = getFluxStoresList(cachedStores.AudioRouteStore);
+    }
+
+    if (!cachedStores.AudioRouteStore && allStores) {
+      cachedStores.AudioRouteStore = findStoreFromList(allStores, 'AudioRouteStore', function (s) {
+        return typeof s.getCurrentRouteType === 'function';
+      });
+    }
+
+    if (!cachedStores.RTCConnectionStore) {
+      cachedStores.RTCConnectionStore =
+        findStoreFromList(allStores, 'RTCConnectionStore', function (s) {
+          return typeof s.getRTCConnection === 'function' || (typeof s.isConnected === 'function' && typeof s.getChannelId === 'function' && typeof s.getState === 'function');
+        }) ||
+        findStoreDirect('RTCConnectionStore', 'isConnected', ['isConnected', 'getChannelId', 'getRTCConnection']) ||
+        findStoreDirect('RTCConnectionStore', 'isConnected', ['isConnected', 'getChannelId', 'getState']);
+    }
+
+    if (!cachedStores.SelectedChannelStore) {
+      cachedStores.SelectedChannelStore =
+        findStoreFromList(allStores, 'SelectedChannelStore', function (s) {
+          return typeof s.getVoiceChannelId === 'function';
+        }) ||
+        findStoreDirect('SelectedChannelStore', 'getVoiceChannelId', ['getVoiceChannelId', 'getChannelId']) ||
+        unwrapModule(findByPropsSafe('getVoiceChannelId'), 'getVoiceChannelId');
+    }
+
+    if (!cachedStores.VoiceStateStore) {
+      cachedStores.VoiceStateStore =
+        findStoreFromList(allStores, 'VoiceStateStore', function (s) {
+          return typeof s.isCurrentClientInVoiceChannel === 'function' || typeof s.getCurrentClientVoiceChannelId === 'function';
+        }) ||
+        findStoreDirect('VoiceStateStore', 'isCurrentClientInVoiceChannel', ['isCurrentClientInVoiceChannel']) ||
+        unwrapModule(findByPropsSafe('isCurrentClientInVoiceChannel'), 'isCurrentClientInVoiceChannel');
+    }
+
+    if (!cachedStores.AppStateStore) {
+      cachedStores.AppStateStore =
+        findStoreFromList(allStores, 'AppStateStore', function (s) {
+          return getStoreName(s) === 'AppStateStore';
+        }) ||
+        findStoreDirect('AppStateStore', 'getState', null);
+    }
+
     return cachedStores;
+  }
+
+  function getDispatchers() {
+    var list = [];
+    function pushUnique(d) {
+      if (!d || typeof d.subscribe !== 'function') return;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === d) return;
+      }
+      list.push(d);
+    }
+
+    var stores = getStores();
+    if (stores.AudioRouteStore && stores.AudioRouteStore._dispatcher) pushUnique(stores.AudioRouteStore._dispatcher);
+    if (stores.RTCConnectionStore && stores.RTCConnectionStore._dispatcher) pushUnique(stores.RTCConnectionStore._dispatcher);
+    if (stores.SelectedChannelStore && stores.SelectedChannelStore._dispatcher) pushUnique(stores.SelectedChannelStore._dispatcher);
+    if (stores.VoiceStateStore && stores.VoiceStateStore._dispatcher) pushUnique(stores.VoiceStateStore._dispatcher);
+
+    var ub = getUnbound();
+    if (ub && ub.metro && ub.metro.common && ub.metro.common.Dispatcher) {
+      pushUnique(ub.metro.common.Dispatcher);
+    }
+    if (ub && ub.flux && ub.flux.Dispatcher) {
+      pushUnique(ub.flux.Dispatcher);
+    }
+    if (list.length === 0) {
+      var found = findByPropsSafe('dispatch', 'subscribe');
+      pushUnique(found);
+    }
+    return list;
   }
 
   function getSetting(key) {
@@ -343,6 +507,15 @@
         }
       } catch (_) {}
     }
+    var vs = stores.VoiceStateStore;
+    if (vs) {
+      try {
+        if (typeof vs.getCurrentClientVoiceChannelId === 'function') {
+          var clientChannel = vs.getCurrentClientVoiceChannelId();
+          if (clientChannel) return clientChannel;
+        }
+      } catch (_) {}
+    }
     return null;
   }
 
@@ -362,6 +535,21 @@
       try {
         if (typeof selected.getVoiceChannelId === 'function' && selected.getVoiceChannelId()) return true;
       } catch (_) {}
+    }
+    var vs = stores.VoiceStateStore;
+    if (vs) {
+      try {
+        if (typeof vs.isCurrentClientInVoiceChannel === 'function' && vs.isCurrentClientInVoiceChannel()) return true;
+      } catch (_) {}
+      try {
+        if (typeof vs.getCurrentClientVoiceChannelId === 'function' && vs.getCurrentClientVoiceChannelId()) return true;
+      } catch (_) {}
+    }
+    // Last-resort fallback only when none of the three voice stores could be located:
+    // Discord's AudioRouteStore holds a live non-unknown route only while connected to voice.
+    if (!rtc && !selected && !vs) {
+      var routeFromStore = getStoreAudioRoute();
+      if (routeFromStore !== 'unknown') return true;
     }
     return false;
   }
@@ -414,6 +602,9 @@
       if (!running) return Promise.resolve({ switched: false, reason: 'stopped' });
       if (!isAppActive()) return Promise.resolve({ switched: false, reason: 'not-active' });
       if (!isInVoice()) return Promise.resolve({ switched: false, reason: 'not-in-voice' });
+      if (Date.now() - lastSwitchAt < SWITCH_COOLDOWN_MS) {
+        return Promise.resolve({ switched: false, reason: 'cooldown' });
+      }
     }
 
     return getCurrentAudioRoute().then(function (route) {
@@ -424,15 +615,16 @@
         if (!running) return { switched: false, reason: 'stopped' };
         if (!isAppActive()) return { switched: false, reason: 'not-active' };
         if (!isInVoice()) return { switched: false, reason: 'not-in-voice' };
+        if (Date.now() - lastSwitchAt < SWITCH_COOLDOWN_MS) {
+          return { switched: false, reason: 'cooldown', route: route };
+        }
       }
 
       if (!force && route === 'speaker') {
-        addLog(reasonTag + ': already speaker');
         return { switched: false, reason: 'already-speaker', route: route };
       }
 
       if (!force && route === 'unknown') {
-        addLog(reasonTag + ': route unknown (skip)');
         return { switched: false, reason: 'route-unknown-skip', route: route };
       }
 
@@ -443,6 +635,7 @@
       }
 
       try {
+        lastSwitchAt = Date.now();
         picker.toggleSpeaker(true);
         addLog(reasonTag + ': ' + route + ' -> speaker');
         return { switched: true, reason: 'switched', route: route };
@@ -458,6 +651,8 @@
     if (!isAppActive() || !isInVoice()) return;
 
     var now = Date.now();
+    foregroundGuardUntil = now + FOREGROUND_GUARD_MS;
+
     if (now - lastWaveAt < DEDUPE_WINDOW_MS && pendingTimers.length > 0) {
       return;
     }
@@ -465,22 +660,18 @@
     clearPendingTimers();
     lastWaveAt = now;
     var token = waveToken;
-    var settled = false;
 
     for (var i = 0; i < WAVE_DELAYS_MS.length; i++) {
       (function (delay) {
         var runAttempt = function () {
-          if (!running || settled || token !== waveToken) return;
+          if (!running || token !== waveToken) return;
           applySpeakerphoneOnce({
             force: false,
             token: token,
             reasonTag: reasonTag || 'wave',
           }).then(function (res) {
             if (!res || token !== waveToken) return;
-            // Once we explicitly switched to speakerphone OR saw Bluetooth/wired to respect,
-            // stop the wave immediately so we never double-toggle AudioRoutePicker.toggleSpeaker!
-            if (res.switched || res.reason === 'external-audio') {
-              settled = true;
+            if (res.reason === 'external-audio') {
               clearPendingTimers();
             }
           });
@@ -496,23 +687,42 @@
     }
   }
 
-  function handleAppStateChange(nextState) {
+  function handleAudioRouteStoreChange() {
+    if (!running) return;
+    if (!isAppActive() || !isInVoice()) return;
+    if (Date.now() > foregroundGuardUntil) return;
+
+    var route = getStoreAudioRoute();
+    if (route === 'receiver') {
+      applySpeakerphoneOnce({ force: false, reasonTag: 'route-drop' });
+    } else if (!getSetting('respectExternalAudio') && (route === 'bluetooth' || route === 'wired')) {
+      applySpeakerphoneOnce({ force: false, reasonTag: 'route-drop' });
+    }
+  }
+
+  function handleAppStateChange(nextState, sourceTag) {
     if (!running || typeof nextState !== 'string') return;
     var prevState = lastAppState;
     lastAppState = nextState;
+    appStateEventCount += 1;
 
     if (nextState === 'active') {
-      if (prevState !== 'active' && getSetting('enabledOnForeground') && isInVoice()) {
-        scheduleSpeakerphoneWave('fg');
+      if (prevState !== 'active') {
+        var voiceNow = isInVoice();
+        addLog('fg(' + (sourceTag || 'rn') + '): voice=' + (voiceNow ? 'yes' : 'no'));
+        if (getSetting('enabledOnForeground') && voiceNow) {
+          scheduleSpeakerphoneWave('fg');
+        }
       }
     } else {
       clearPendingTimers();
+      foregroundGuardUntil = 0;
     }
   }
 
   function handleFluxAppStateUpdate(action) {
     if (!action || typeof action.state !== 'string') return;
-    handleAppStateChange(action.state);
+    handleAppStateChange(action.state, 'flux');
   }
 
   function handleRtcConnectionState(action) {
@@ -521,6 +731,7 @@
 
     if (state === 'DISCONNECTED') {
       lastVoiceChannelId = null;
+      foregroundGuardUntil = 0;
       clearPendingTimers();
       return;
     }
@@ -536,6 +747,7 @@
       }
     } else if (!isInVoice()) {
       lastVoiceChannelId = null;
+      foregroundGuardUntil = 0;
       clearPendingTimers();
     }
   }
@@ -565,39 +777,35 @@
       var respectExternalAudio = _respect[0];
       var setRespectExternalAudio = _respect[1];
 
-      var _status = ReactLib.useState(function () {
+      function buildStatusSnapshot(route, noteText) {
         var stores = getStores();
+        var picker = getAudioRoutePicker();
         return {
           inVoice: isInVoice(),
-          route: getStoreAudioRoute(),
-          storeFound: Boolean(stores.AudioRouteStore),
-          emitterFound: Boolean(getNativeAudioRouteEmitter()),
+          voiceChannelId: getActiveVoiceChannelId(),
+          route: route,
           rawNative: lastRawNativeRoute,
-          hasPicker: Boolean(getAudioRoutePicker() && typeof getAudioRoutePicker().toggleSpeaker === 'function'),
+          storesSummary:
+            'RTC:' + (stores.RTCConnectionStore ? 'OK' : 'No') +
+            ' Sel:' + (stores.SelectedChannelStore ? 'OK' : 'No') +
+            ' Voice:' + (stores.VoiceStateStore ? 'OK' : 'No') +
+            ' Route:' + (stores.AudioRouteStore ? 'OK' : 'No'),
+          appStateInfo: (lastAppState || readAppState() || '?') + ' (events: ' + appStateEventCount + ')',
+          hasPicker: Boolean(picker && typeof picker.toggleSpeaker === 'function'),
           logs: recentLogs.slice(),
-          note: '',
+          note: typeof noteText === 'string' ? noteText : '',
         };
+      }
+
+      var _status = ReactLib.useState(function () {
+        return buildStatusSnapshot(getStoreAudioRoute(), '');
       });
       var status = _status[0];
       var setStatus = _status[1];
 
       function refreshStatus(noteText) {
-        var stores = getStores();
-        var voiceNow = isInVoice();
-        var pickerNow = Boolean(getAudioRoutePicker() && typeof getAudioRoutePicker().toggleSpeaker === 'function');
-        var storeFoundNow = Boolean(stores.AudioRouteStore);
-        var emitterFoundNow = Boolean(getNativeAudioRouteEmitter());
         getCurrentAudioRoute().then(function (route) {
-          setStatus({
-            inVoice: voiceNow,
-            route: route,
-            storeFound: storeFoundNow,
-            emitterFound: emitterFoundNow,
-            rawNative: lastRawNativeRoute,
-            hasPicker: pickerNow,
-            logs: recentLogs.slice(),
-            note: typeof noteText === 'string' ? noteText : '',
-          });
+          setStatus(buildStatusSnapshot(route, noteText));
         });
       }
 
@@ -704,12 +912,12 @@
           ReactLib.createElement(
             Text,
             { style: { fontSize: 13, fontWeight: '700', color: '#B5BAC1', marginBottom: 6 } },
-            'STATUS (v1.0.1)'
+            'STATUS (v' + PLUGIN_VERSION + ')'
           ),
           ReactLib.createElement(
             Text,
             { style: { fontSize: 14, color: '#DBDEE1', marginBottom: 3 } },
-            'In voice call: ' + (status.inVoice ? 'Yes' : 'No')
+            'In voice call: ' + (status.inVoice ? 'Yes' : 'No') + (status.voiceChannelId ? ' (' + status.voiceChannelId + ')' : '')
           ),
           ReactLib.createElement(
             Text,
@@ -718,8 +926,13 @@
           ),
           ReactLib.createElement(
             Text,
-            { style: { fontSize: 14, color: '#DBDEE1', marginBottom: 3 } },
-            'Route store / emitter: ' + (status.storeFound ? 'Store OK' : 'No store') + ' / ' + (status.emitterFound ? 'Emitter OK' : 'No emitter')
+            { style: { fontSize: 13, color: '#DBDEE1', marginBottom: 3 } },
+            'Stores: ' + status.storesSummary
+          ),
+          ReactLib.createElement(
+            Text,
+            { style: { fontSize: 13, color: '#DBDEE1', marginBottom: 3 } },
+            'AppState: ' + status.appStateInfo
           ),
           ReactLib.createElement(
             Text,
@@ -779,17 +992,22 @@
       running = true;
       cachedStores = null;
       cachedRN = null;
-      cachedDispatcher = null;
       cachedNativeEmitter = null;
       nativeEmitterSearched = false;
+      lastSwitchAt = 0;
+      foregroundGuardUntil = 0;
+      appStateEventCount = 0;
       lastAppState = readAppState();
       lastVoiceChannelId = getActiveVoiceChannelId();
-      addLog('started');
+      addLog('started (v' + PLUGIN_VERSION + ')');
 
       var rn = getReactNative();
       if (rn && rn.AppState && typeof rn.AppState.addEventListener === 'function') {
         try {
-          var sub = rn.AppState.addEventListener('change', handleAppStateChange);
+          var appStateHandler = function (next) {
+            handleAppStateChange(next, 'rn');
+          };
+          var sub = rn.AppState.addEventListener('change', appStateHandler);
           if (sub && typeof sub.remove === 'function') {
             cleanupFns.push(function () {
               try {
@@ -799,29 +1017,45 @@
           } else if (typeof rn.AppState.removeEventListener === 'function') {
             cleanupFns.push(function () {
               try {
-                rn.AppState.removeEventListener('change', handleAppStateChange);
+                rn.AppState.removeEventListener('change', appStateHandler);
               } catch (_) {}
             });
           }
         } catch (_) {}
       }
 
-      var dispatcher = getDispatcher();
-      if (dispatcher && typeof dispatcher.subscribe === 'function') {
-        try {
-          dispatcher.subscribe('APP_STATE_UPDATE', handleFluxAppStateUpdate);
-          cleanupFns.push(function () {
-            try {
-              dispatcher.unsubscribe('APP_STATE_UPDATE', handleFluxAppStateUpdate);
-            } catch (_) {}
-          });
-        } catch (_) {}
+      var dispatchers = getDispatchers();
+      for (var d = 0; d < dispatchers.length; d++) {
+        (function (dispatcher) {
+          try {
+            dispatcher.subscribe('APP_STATE_UPDATE', handleFluxAppStateUpdate);
+            cleanupFns.push(function () {
+              try {
+                dispatcher.unsubscribe('APP_STATE_UPDATE', handleFluxAppStateUpdate);
+              } catch (_) {}
+            });
+          } catch (_) {}
 
+          try {
+            dispatcher.subscribe('RTC_CONNECTION_STATE', handleRtcConnectionState);
+            cleanupFns.push(function () {
+              try {
+                dispatcher.unsubscribe('RTC_CONNECTION_STATE', handleRtcConnectionState);
+              } catch (_) {}
+            });
+          } catch (_) {}
+        })(dispatchers[d]);
+      }
+
+      var stores = getStores();
+      if (stores.AudioRouteStore && typeof stores.AudioRouteStore.addChangeListener === 'function') {
         try {
-          dispatcher.subscribe('RTC_CONNECTION_STATE', handleRtcConnectionState);
+          stores.AudioRouteStore.addChangeListener(handleAudioRouteStoreChange);
           cleanupFns.push(function () {
             try {
-              dispatcher.unsubscribe('RTC_CONNECTION_STATE', handleRtcConnectionState);
+              if (typeof stores.AudioRouteStore.removeChangeListener === 'function') {
+                stores.AudioRouteStore.removeChangeListener(handleAudioRouteStoreChange);
+              }
             } catch (_) {}
           });
         } catch (_) {}
@@ -842,11 +1076,12 @@
       }
       cleanupFns = [];
       lastWaveAt = 0;
+      lastSwitchAt = 0;
+      foregroundGuardUntil = 0;
       lastAppState = null;
       lastVoiceChannelId = null;
       cachedStores = null;
       cachedRN = null;
-      cachedDispatcher = null;
       cachedNativeEmitter = null;
       nativeEmitterSearched = false;
     },

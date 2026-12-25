@@ -1,0 +1,14 @@
+{
+  "id": "platberlitz.always-speakerphone",
+  "name": "Always Speakerphone",
+  "description": "Switches Discord voice calls to speakerphone whenever you enter or return to Discord while on voice.",
+  "authors": [
+    {
+      "name": "platberlitz",
+      "id": "0"
+    }
+  ],
+  "version": "1.0.0",
+  "type": "plugin",
+  "main": "index.js"
+}
